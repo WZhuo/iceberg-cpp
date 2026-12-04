@@ -20,12 +20,16 @@
 #include "iceberg/update/expire_snapshots.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -44,6 +48,7 @@
 #include "iceberg/util/error_collector.h"
 #include "iceberg/util/executor_util_internal.h"
 #include "iceberg/util/macros.h"
+#include "iceberg/util/reachable_file_util.h"
 #include "iceberg/util/retry_util.h"
 #include "iceberg/util/snapshot_util.h"
 #include "iceberg/util/string_util.h"
@@ -60,6 +65,28 @@ Result<std::unique_ptr<ManifestReader>> MakeManifestReader(
   TableMetadataCache metadata_cache(&metadata);
   ICEBERG_ASSIGN_OR_RAISE(auto specs_by_id, metadata_cache.GetPartitionSpecsById());
   return ManifestReader::Make(manifest, file_io, std::move(schema), specs_by_id.get());
+}
+
+/// \brief True if a manifest could not be read because its file is missing.
+///
+/// FileIO implementations report a missing file as kNotFound, or as kIOError when it
+/// is opened. kIOError also reports a failed read of a file that exists, which leaves
+/// its entries unknown, so the file is skipped only if checking its size reports it
+/// as missing.
+bool IsMissingFile(const Error& error, const std::shared_ptr<FileIO>& io,
+                   const std::string& location) {
+  if (error.kind == ErrorKind::kNotFound) {
+    return true;
+  }
+  if (error.kind != ErrorKind::kIOError) {
+    return false;
+  }
+  auto file = io->NewInputFile(location);
+  if (!file.has_value()) {
+    return file.error().kind == ErrorKind::kNotFound;
+  }
+  auto size = file.value()->Size();
+  return !size.has_value() && size.error().kind == ErrorKind::kNotFound;
 }
 
 /// \brief Abstract strategy for cleaning up files after snapshot expiration.
@@ -241,9 +268,13 @@ class ReachableFileCleanup : public FileCleanupStrategy {
 
       if (!manifests_to_delete.empty()) {
         if (level == CleanupLevel::kAll) {
-          // Deleting data and delete files.
-          auto files_to_delete = FindFilesToDelete(
-              metadata_before_expiration, manifests_to_delete, current_manifests);
+          // Deleting data and delete files. Stop before deleting any file if the files
+          // to delete cannot be determined. They stay in storage for orphan file
+          // cleanup, and the manifests that list them stay for inspection.
+          ICEBERG_ASSIGN_OR_RAISE(
+              auto files_to_delete,
+              FindFilesToDelete(metadata_before_expiration, metadata_after_expiration,
+                                manifests_to_delete, current_manifests));
           DeleteFiles(files_to_delete);
         }
 
@@ -265,25 +296,11 @@ class ReachableFileCleanup : public FileCleanupStrategy {
   }
 
  private:
-  /// \brief Collect manifests for a snapshot into manifests.
-  Result<std::unordered_set<ManifestFile>> ReadManifestsForSnapshot(
-      const TableMetadata& metadata, int64_t snapshot_id) {
-    ICEBERG_ASSIGN_OR_RAISE(auto snapshot, metadata.SnapshotById(snapshot_id));
-
-    SnapshotReader snapshot_reader(snapshot.get());
-    ICEBERG_ASSIGN_OR_RAISE(auto snapshot_manifests, snapshot_reader.Manifests(file_io_));
-
-    return snapshot_manifests | std::views::as_rvalue |
-           std::ranges::to<std::unordered_set<ManifestFile>>();
-  }
-
   /// \brief Collect manifests for a set of snapshots.
   Result<std::unordered_set<ManifestFile>> ReadManifests(
       const TableMetadata& metadata, const std::unordered_set<int64_t>& snapshot_ids) {
-    return ParallelCollect(plan_executor_, snapshot_ids,
-                           [this, &metadata](int64_t snapshot_id) {
-                             return ReadManifestsForSnapshot(metadata, snapshot_id);
-                           });
+    return ReachableFileUtil::ManifestsForSnapshots(metadata, snapshot_ids, file_io_,
+                                                    plan_executor_);
   }
 
   /// \brief Remove manifests still referenced by retained snapshots.
@@ -305,24 +322,6 @@ class ReachableFileCleanup : public FileCleanupStrategy {
     return manifests_to_delete;
   }
 
-  Result<std::unordered_set<std::string>> ReadLiveFilePaths(
-      const TableMetadata& metadata, const ManifestFile& manifest) {
-    // TODO(shangxinli): optimize by only reading file paths
-    ICEBERG_ASSIGN_OR_RAISE(auto reader,
-                            MakeManifestReader(manifest, file_io_, metadata));
-    reader->Select({"file_path"});
-    ICEBERG_ASSIGN_OR_RAISE(auto entries, reader->LiveEntries());
-
-    std::unordered_set<std::string> file_paths;
-    for (const auto& entry : entries) {
-      if (entry.data_file) {
-        file_paths.insert(entry.data_file->file_path);
-      }
-    }
-
-    return file_paths;
-  }
-
   /// \brief Project manifests to manifest paths for deletion.
   std::unordered_set<std::string> ManifestPaths(
       const std::unordered_set<ManifestFile>& manifests) const {
@@ -335,40 +334,49 @@ class ReachableFileCleanup : public FileCleanupStrategy {
   }
 
   /// \brief Find files to delete from manifests being removed.
-  std::unordered_set<std::string> FindFilesToDelete(
-      const TableMetadata& metadata,
+  ///
+  /// Expired manifests are resolved against the pre-expiration metadata, which may
+  /// still hold their partition specs, and retained manifests against the committed
+  /// metadata, which holds the specs that a transaction may have added.
+  Result<std::unordered_set<std::string>> FindFilesToDelete(
+      const TableMetadata& expired_metadata, const TableMetadata& retained_metadata,
       const std::unordered_set<ManifestFile>& manifests_to_delete,
       const std::unordered_set<ManifestFile>& current_manifests) {
+    // Resolve the schema up front, so that a missing schema is not mistaken for a
+    // missing manifest below.
+    ICEBERG_RETURN_UNEXPECTED(expired_metadata.Schema());
+
     // Collect live file paths from manifests being deleted.
     auto live_file_results = ParallelCollect(
         plan_executor_, manifests_to_delete,
-        [this, &metadata](
+        [this, &expired_metadata](
             const ManifestFile& manifest) -> Result<std::unordered_set<std::string>> {
-          auto result = ReadLiveFilePaths(metadata, manifest);
-          // Ignore expired-manifest read failures and keep scanning candidates.
-          if (!result.has_value()) {
+          ICEBERG_RETURN_UNEXPECTED(
+              expired_metadata.PartitionSpecById(manifest.partition_spec_id));
+          auto result =
+              ReachableFileUtil::LiveFileLocations(manifest, expired_metadata, file_io_);
+          // Skip expired manifests that are missing and keep scanning candidates, so
+          // that the remaining expired files are still deleted. The missing manifest's
+          // data files stay in storage and can be found later by orphan file cleanup.
+          // This is what IgnoresExpiredDeleteManifestReadFailures asserts. Other
+          // failures, such as a manifest that fails to decode, stop the cleanup.
+          if (!result.has_value() &&
+              IsMissingFile(result.error(), file_io_, manifest.manifest_path)) {
             return std::unordered_set<std::string>{};
           }
-          return std::move(result).value();
+          return result;
         });
-    if (!live_file_results.has_value()) {
-      return {};
-    }
+    ICEBERG_RETURN_UNEXPECTED(live_file_results);
     auto files_to_delete = std::move(live_file_results).value();
     if (files_to_delete.empty()) {
       return files_to_delete;
     }
 
     // Remove files still referenced by current manifests.
-    auto current_live_results =
-        ParallelCollect(plan_executor_, current_manifests,
-                        [this, &metadata](const ManifestFile& manifest) {
-                          return ReadLiveFilePaths(metadata, manifest);
-                        });
+    auto current_live_results = ReachableFileUtil::LiveFileLocationsForManifests(
+        current_manifests, retained_metadata, file_io_, plan_executor_);
     // Fail closed if any retained manifest cannot be read safely.
-    if (!current_live_results.has_value()) {
-      return std::unordered_set<std::string>{};
-    }
+    ICEBERG_RETURN_UNEXPECTED(current_live_results);
     for (const auto& file_path : current_live_results.value()) {
       files_to_delete.erase(file_path);
     }
@@ -396,6 +404,9 @@ class ReachableFileCleanup : public FileCleanupStrategy {
 class IncrementalFileCleanup : public FileCleanupStrategy {
  public:
   using FileCleanupStrategy::FileCleanupStrategy;
+
+  /// Most live paths of scanned retained manifests kept to avoid reading them again.
+  static constexpr size_t kMaxReusedLivePaths = 100'000;
 
   Status CleanFiles(const TableMetadata& metadata_before_expiration,
                     const TableMetadata& metadata_after_expiration,
@@ -466,13 +477,11 @@ class IncrementalFileCleanup : public FileCleanupStrategy {
               if (!snapshot) {
                 return {};
               }
+              // A retained manifest list that cannot be read would hide manifests
+              // still in use, so stop instead of deleting them.
               SnapshotReader snapshot_reader(snapshot.get());
-              auto manifests_result = snapshot_reader.Manifests(file_io_);
-              if (!manifests_result.has_value()) {
-                // best-effort
-                return {};
-              }
-              auto manifests = std::move(manifests_result).value();
+              ICEBERG_ASSIGN_OR_RAISE(auto manifests,
+                                      snapshot_reader.Manifests(file_io_));
               std::unordered_set<std::string> valid_manifest_result;
               std::unordered_set<ManifestFile> scan_manifest_result;
               for (auto& manifest : manifests) {
@@ -539,10 +548,16 @@ class IncrementalFileCleanup : public FileCleanupStrategy {
                 return {};
               }
 
+              // Skip a missing manifest list, but stop if one that exists cannot be
+              // read, since the files it lists are then unknown.
               SnapshotReader snapshot_reader(snapshot.get());
               auto manifests_result = snapshot_reader.Manifests(file_io_);
               if (!manifests_result.has_value()) {
-                return {};
+                if (IsMissingFile(manifests_result.error(), file_io_,
+                                  snapshot->manifest_list)) {
+                  return {};
+                }
+                return unexpected<Error>(std::move(manifests_result).error());
               }
 
               auto manifests = std::move(manifests_result).value();
@@ -587,8 +602,14 @@ class IncrementalFileCleanup : public FileCleanupStrategy {
       // Manifests may reference partition specs that were pruned during expiration
       // when CleanExpiredMetadata is enabled, so resolve schemas/specs against the
       // pre-expiration metadata.
-      auto files_to_delete = FindFilesToDelete(
-          metadata_before_expiration, manifests_to_scan, manifests_to_revert, valid_ids);
+      // Stop before deleting any file if planning fails. The expired files stay in
+      // storage for orphan file cleanup, and the manifests that list them stay for
+      // inspection.
+      ICEBERG_ASSIGN_OR_RAISE(
+          auto files_to_delete,
+          FindFilesToDelete(metadata_before_expiration, metadata_after_expiration,
+                            manifests_to_scan, manifests_to_revert, valid_ids,
+                            valid_manifests, metadata_after_expiration.snapshots));
       DeleteFiles(files_to_delete);
     }
 
@@ -608,62 +629,212 @@ class IncrementalFileCleanup : public FileCleanupStrategy {
   }
 
  private:
+  /// \brief Read the entries of a manifest, or no entries if the manifest is missing
+  /// and no retained snapshot references it.
+  ///
+  /// Other failures are returned, so that cleanup stops before deleting metadata
+  /// whose data files could not be determined.
+  Result<std::vector<ManifestEntry>> ReadEntries(
+      const ManifestFile& manifest, const TableMetadata& metadata,
+      const std::unordered_set<std::string>& retained_manifests) {
+    auto entries = [&]() -> Result<std::vector<ManifestEntry>> {
+      ICEBERG_ASSIGN_OR_RAISE(auto reader,
+                              MakeManifestReader(manifest, file_io_, metadata));
+      // Only the entry status, snapshot ID and file path are used, so partition
+      // values and metrics are not decoded.
+      reader->Select({"file_path"});
+      return reader->Entries();
+    }();
+    if (!entries.has_value() && !retained_manifests.contains(manifest.manifest_path) &&
+        IsMissingFile(entries.error(), file_io_, manifest.manifest_path)) {
+      return std::vector<ManifestEntry>{};
+    }
+    return entries;
+  }
+
   /// \brief Resolve the data files that the incremental pass identified for deletion.
   ///
   /// For manifests_to_scan, read DELETED entries whose snapshot id is no longer valid.
   /// For manifests_to_revert, read every ADDED entry.
-  std::unordered_set<std::string> FindFilesToDelete(
-      const TableMetadata& metadata,
+  Result<std::unordered_set<std::string>> FindFilesToDelete(
+      const TableMetadata& metadata, const TableMetadata& retained_metadata,
       const std::unordered_set<ManifestFile>& manifests_to_scan,
       const std::unordered_set<ManifestFile>& manifests_to_revert,
-      const std::unordered_set<int64_t>& valid_ids) {
+      const std::unordered_set<int64_t>& valid_ids,
+      const std::unordered_set<std::string>& retained_manifests,
+      const std::vector<std::shared_ptr<Snapshot>>& retained_snapshots) {
+    // Resolve the schema up front, so that a missing schema is not mistaken for a
+    // missing manifest below.
+    ICEBERG_RETURN_UNEXPECTED(metadata.Schema());
+    std::atomic<size_t> reused_live_paths = 0;
     auto files_to_delete = ParallelCollect(
         plan_executor_, manifests_to_scan,
-        [this, &metadata, &valid_ids](
-            const ManifestFile& manifest) -> Result<std::unordered_set<std::string>> {
-          auto reader_result = MakeManifestReader(manifest, file_io_, metadata);
-          if (!reader_result.has_value()) {
-            return {};
-          }
-          auto entries_result = reader_result.value()->Entries();
-          if (!entries_result.has_value()) {
-            return {};
-          }
-          std::unordered_set<std::string> result;
-          for (const auto& entry : entries_result.value()) {
-            if (entry.status == ManifestStatus::kDeleted &&
+        [this, &metadata, &valid_ids, &retained_manifests,
+         &reused_live_paths](const ManifestFile& manifest)
+            -> Result<std::tuple<std::unordered_set<std::string>,
+                                 std::unordered_set<std::string>,
+                                 std::unordered_set<std::string>>> {
+          ICEBERG_ASSIGN_OR_RAISE(auto entries,
+                                  ReadEntries(manifest, metadata, retained_manifests));
+          // Candidates, live paths of reused manifests, and the reused manifests.
+          std::tuple<std::unordered_set<std::string>, std::unordered_set<std::string>,
+                     std::unordered_set<std::string>>
+              result;
+          auto& [candidates, live, reused] = result;
+          for (const auto& entry : entries) {
+            if (entry.data_file && entry.status == ManifestStatus::kDeleted &&
                 entry.snapshot_id.has_value() &&
-                !valid_ids.contains(entry.snapshot_id.value()) && entry.data_file) {
-              result.insert(entry.data_file->file_path);
+                !valid_ids.contains(entry.snapshot_id.value())) {
+              candidates.insert(entry.data_file->file_path);
+            }
+          }
+          if (!retained_manifests.contains(manifest.manifest_path)) {
+            return result;
+          }
+          // A retained manifest is read here already, so its live paths are kept for
+          // the check below instead of reading it again, within a budget that bounds
+          // memory. A manifest over the budget is read again below, keeping only the
+          // candidates.
+          const auto live_count = static_cast<size_t>(
+              std::ranges::count_if(entries, [](const ManifestEntry& entry) {
+                return entry.data_file && entry.status != ManifestStatus::kDeleted;
+              }));
+          if (reused_live_paths.fetch_add(live_count, std::memory_order_relaxed) +
+                  live_count >
+              kMaxReusedLivePaths) {
+            reused_live_paths.fetch_sub(live_count, std::memory_order_relaxed);
+            return result;
+          }
+          reused.insert(manifest.manifest_path);
+          for (auto& entry : entries) {
+            if (entry.data_file && entry.status != ManifestStatus::kDeleted) {
+              live.insert(std::move(entry.data_file->file_path));
             }
           }
           return result;
         },
         manifests_to_revert,
-        [this, &metadata](
+        [this, &metadata, &retained_manifests](
             const ManifestFile& manifest) -> Result<std::unordered_set<std::string>> {
-          auto reader_result = MakeManifestReader(manifest, file_io_, metadata);
-          if (!reader_result.has_value()) {
-            return {};
-          }
-          auto entries_result = reader_result.value()->Entries();
-          if (!entries_result.has_value()) {
-            return {};
-          }
+          ICEBERG_ASSIGN_OR_RAISE(auto entries,
+                                  ReadEntries(manifest, metadata, retained_manifests));
           std::unordered_set<std::string> result;
-          for (const auto& entry : entries_result.value()) {
+          for (const auto& entry : entries) {
             if (entry.status == ManifestStatus::kAdded && entry.data_file) {
               result.insert(entry.data_file->file_path);
             }
           }
           return result;
         });
-    if (!files_to_delete.has_value()) {
-      return {};
-    }
-    auto [scan_results, revert_results] = std::move(files_to_delete).value();
+    ICEBERG_RETURN_UNEXPECTED(files_to_delete);
+    auto [scan, revert_results] = std::move(files_to_delete).value();
+    auto& [scan_results, scanned_live, scanned] = scan;
     scan_results.merge(revert_results);
-    return scan_results;
+    for (const auto& path : scanned_live) {
+      scan_results.erase(path);
+    }
+    scanned_live.clear();
+    if (scan_results.empty()) {
+      return std::move(scan_results);
+    }
+
+    // Retained manifest lists were read above, but their descriptors are collected
+    // only now that there are candidates, so that a cleanup without any does not
+    // pay for it.
+    std::unordered_map<std::string, ManifestFile> retained_manifest_files;
+    for (const auto& snapshot : retained_snapshots) {
+      if (!snapshot) {
+        continue;
+      }
+      SnapshotReader snapshot_reader(snapshot.get());
+      ICEBERG_ASSIGN_OR_RAISE(auto manifests, snapshot_reader.Manifests(file_io_));
+      for (auto& manifest : manifests) {
+        if (!scanned.contains(manifest.manifest_path) &&
+            (manifest.has_added_files() || manifest.has_existing_files())) {
+          retained_manifest_files.try_emplace(manifest.manifest_path,
+                                              std::move(manifest));
+        }
+      }
+    }
+
+    // A path can be live again in a retained snapshot, for example a file that was
+    // re-added, or a Puffin file that also holds live deletion vectors. Keep those.
+    // Entries are streamed and only matching candidates are kept, so memory stays
+    // proportional to the candidates.
+    // Manifests are skipped once every candidate is known to be live. A manifest
+    // that cannot be read only matters if some candidate is not, so read errors are
+    // reported after all manifests were read, independent of the order.
+    std::mutex live_mutex;
+    std::optional<Error> read_error;
+    std::unordered_set<std::string> live_candidates;
+    std::atomic<bool> all_live = false;
+    TaskGroup group;
+    group.SetExecutor(plan_executor_);
+    // A manifest without added or existing entries has no live entries, and the live
+    // entries of a manifest scanned above are already removed. Manifests are read in
+    // path order without an executor.
+    auto ordered = retained_manifest_files | std::views::values |
+                   std::views::transform([](const ManifestFile& m) { return &m; }) |
+                   std::ranges::to<std::vector<const ManifestFile*>>();
+    std::ranges::sort(ordered, {}, &ManifestFile::manifest_path);
+    for (const ManifestFile* manifest_ptr : ordered) {
+      const ManifestFile& manifest = *manifest_ptr;
+      group.Submit([this, &manifest, &retained_metadata, &scan_results, &live_mutex,
+                    &live_candidates, &all_live, &read_error]() -> Status {
+        if (all_live.load(std::memory_order_relaxed)) {
+          return {};
+        }
+        auto read = [&]() -> Status {
+          ICEBERG_ASSIGN_OR_RAISE(auto schema, retained_metadata.Schema());
+          ICEBERG_ASSIGN_OR_RAISE(
+              auto spec, retained_metadata.PartitionSpecById(manifest.partition_spec_id));
+          ICEBERG_ASSIGN_OR_RAISE(
+              auto reader, ManifestReader::Make(manifest, file_io_, std::move(schema),
+                                                std::move(spec)));
+          reader->Select({"file_path"});
+          ICEBERG_ASSIGN_OR_RAISE(auto entries, reader->LiveEntriesStream());
+          while (!all_live.load(std::memory_order_relaxed)) {
+            ICEBERG_ASSIGN_OR_RAISE(auto entry, entries->Next());
+            if (!entry.has_value()) {
+              return {};
+            }
+            if (entry->data_file && scan_results.contains(entry->data_file->file_path)) {
+              std::lock_guard lock(live_mutex);
+              live_candidates.insert(std::move(entry->data_file->file_path));
+              if (live_candidates.size() == scan_results.size()) {
+                all_live.store(true, std::memory_order_relaxed);
+              }
+            }
+          }
+          return {};
+        };
+        // Readers of malformed files may throw, which is a read error as well.
+        Status status;
+        try {
+          status = read();
+        } catch (const std::exception& e) {
+          status =
+              InvalidManifest("Failed to read {}: {}", manifest.manifest_path, e.what());
+        } catch (...) {
+          status = InvalidManifest("Failed to read {}", manifest.manifest_path);
+        }
+        if (!status.has_value()) {
+          std::lock_guard lock(live_mutex);
+          if (!read_error.has_value()) {
+            read_error = std::move(status).error();
+          }
+        }
+        return {};
+      });
+    }
+    ICEBERG_RETURN_UNEXPECTED(std::move(group).Run());
+    if (read_error.has_value() && !all_live.load(std::memory_order_relaxed)) {
+      return unexpected<Error>(std::move(read_error).value());
+    }
+    for (const auto& path : live_candidates) {
+      scan_results.erase(path);
+    }
+    return std::move(scan_results);
   }
 };
 
