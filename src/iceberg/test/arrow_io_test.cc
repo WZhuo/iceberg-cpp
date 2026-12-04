@@ -345,7 +345,7 @@ class LocalFileIOTest : public TempFileTestBase {
 
 TEST_F(LocalFileIOTest, ReadWriteFile) {
   auto read_res = file_io_->ReadFile(temp_filepath_, std::nullopt);
-  EXPECT_THAT(read_res, IsError(ErrorKind::kIOError));
+  EXPECT_THAT(read_res, IsError(ErrorKind::kNotFound));
   EXPECT_THAT(read_res, HasErrorMessage("Failed to open local file"));
 
   auto write_res = file_io_->WriteFile(temp_filepath_, "hello world");
@@ -377,9 +377,10 @@ TEST_F(LocalFileIOTest, DeleteFiles) {
   std::vector<std::string> paths = {first_path, second_path};
   EXPECT_THAT(file_io_->DeleteFiles(paths), IsOk());
 
-  EXPECT_THAT(file_io_->ReadFile(first_path, std::nullopt), IsError(ErrorKind::kIOError));
+  EXPECT_THAT(file_io_->ReadFile(first_path, std::nullopt),
+              IsError(ErrorKind::kNotFound));
   EXPECT_THAT(file_io_->ReadFile(second_path, std::nullopt),
-              IsError(ErrorKind::kIOError));
+              IsError(ErrorKind::kNotFound));
 }
 
 void VerifyReadFullyReadsFromAbsolutePosition(const std::shared_ptr<FileIO>& file_io,

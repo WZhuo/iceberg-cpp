@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <limits>
 #include <mutex>
@@ -30,6 +31,7 @@
 #include <arrow/io/interfaces.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
+#include <arrow/util/io_util.h>
 #include <arrow/util/uri.h>
 
 #include "iceberg/arrow/arrow_io_internal.h"
@@ -411,6 +413,20 @@ class ArrowPositionOutputStream : public PositionOutputStream {
   int64_t closed_position_ = 0;
 };
 
+/// \brief True if a status reports that a file does not exist.
+///
+/// Arrow file systems report a missing file as an IOError with ENOENT. On Windows,
+/// Arrow also maps other errors to ENOENT, such as an unavailable drive or network
+/// share, so only the errors for a missing file or path count there.
+bool IsFileNotFound(const ::arrow::Status& status) {
+  if (::arrow::internal::ErrnoFromStatus(status) != ENOENT) {
+    return false;
+  }
+  // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND. 0 if there is no Windows error.
+  const int win_error = ::arrow::internal::WinErrorFromStatus(status);
+  return win_error == 0 || win_error == 2 || win_error == 3;
+}
+
 class ArrowInputFile : public InputFile {
  public:
   ArrowInputFile(std::shared_ptr<::arrow::fs::FileSystem> fs, std::string location,
@@ -427,8 +443,13 @@ class ArrowInputFile : public InputFile {
       return *file_size_;
     }
     ::arrow::fs::FileInfo file_info(path_, ::arrow::fs::FileType::File);
-    ICEBERG_ARROW_ASSIGN_OR_RETURN(auto input, fs_->OpenInputFile(file_info));
-    ICEBERG_ARROW_ASSIGN_OR_RETURN(auto size, input->GetSize());
+    auto input = fs_->OpenInputFile(file_info);
+    // Callers need to tell a missing file apart from other failures.
+    if (!input.ok() && IsFileNotFound(input.status())) {
+      return NotFound("{}", input.status().ToString());
+    }
+    ICEBERG_ARROW_RETURN_NOT_OK(input.status());
+    ICEBERG_ARROW_ASSIGN_OR_RETURN(auto size, input.ValueUnsafe()->GetSize());
     return size;
   }
 
