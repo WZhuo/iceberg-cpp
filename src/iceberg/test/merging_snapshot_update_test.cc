@@ -38,6 +38,7 @@
 #include "iceberg/deletes/dv_util_internal.h"
 #include "iceberg/deletes/dv_writer.h"
 #include "iceberg/expression/expressions.h"
+#include "iceberg/file_io.h"
 #include "iceberg/manifest/manifest_entry.h"
 #include "iceberg/manifest/manifest_reader.h"
 #include "iceberg/manifest/manifest_writer.h"
@@ -77,6 +78,60 @@ class MergingSnapshotCapturingReporter final : public MetricsReporter {
   }
 
   std::vector<MetricsReport> reports;
+};
+
+class CountingFileIO : public FileIO {
+ public:
+  explicit CountingFileIO(std::shared_ptr<FileIO> delegate)
+      : delegate_(std::move(delegate)) {}
+
+  Result<std::unique_ptr<InputFile>> NewInputFile(std::string file_location) override {
+    ++input_counts_[file_location];
+    return delegate_->NewInputFile(std::move(file_location));
+  }
+
+  Result<std::unique_ptr<InputFile>> NewInputFile(std::string file_location,
+                                                  size_t length) override {
+    ++input_counts_[file_location];
+    return delegate_->NewInputFile(std::move(file_location), length);
+  }
+
+  Result<std::unique_ptr<OutputFile>> NewOutputFile(std::string file_location) override {
+    return delegate_->NewOutputFile(std::move(file_location));
+  }
+
+  Status DeleteFile(const std::string& file_location) override {
+    return delegate_->DeleteFile(file_location);
+  }
+
+  const std::unordered_map<std::string, std::string>& properties() const override {
+    return delegate_->properties();
+  }
+
+  SupportsStorageCredentials* AsSupportsStorageCredentials() override {
+    return delegate_->AsSupportsStorageCredentials();
+  }
+
+  int64_t InputCount(std::string_view file_location) const {
+    auto it = input_counts_.find(std::string(file_location));
+    return it == input_counts_.end() ? 0 : it->second;
+  }
+
+  std::vector<std::string> InputLocationsWithSuffix(std::string_view suffix) const {
+    std::vector<std::string> locations;
+    for (const auto& entry : input_counts_) {
+      if (entry.first.ends_with(suffix)) {
+        locations.push_back(entry.first);
+      }
+    }
+    return locations;
+  }
+
+  void ResetCounts() { input_counts_.clear(); }
+
+ private:
+  std::shared_ptr<FileIO> delegate_;
+  std::unordered_map<std::string, int64_t> input_counts_;
 };
 
 }  // namespace
@@ -381,6 +436,15 @@ class MergingSnapshotUpdateTest : public MinimalUpdateTestBase {
     EXPECT_THAT(table_->Refresh(), IsOk());
   }
 
+  Result<std::shared_ptr<CountingFileIO>> UseCountingFileIO() {
+    auto counting_io = std::make_shared<CountingFileIO>(file_io_);
+    file_io_ = counting_io;
+    ICEBERG_ASSIGN_OR_RAISE(
+        catalog_, InMemoryCatalog::Make("test_catalog", file_io_, "/warehouse/", {}));
+    RegisterTableFromResource(MetadataResource());
+    return counting_io;
+  }
+
   // Commit file_a_ with FastAppend and refresh the table.
   void CommitFileA() {
     ICEBERG_UNWRAP_OR_FAIL(auto fa, table_->NewFastAppend());
@@ -633,6 +697,43 @@ TEST_F(MergingSnapshotUpdateTest, CommitNewDataFile) {
   ICEBERG_UNWRAP_OR_FAIL(auto snapshot, table_->current_snapshot());
   EXPECT_EQ(snapshot->summary.at(SnapshotSummaryFields::kAddedDataFiles), "1");
   EXPECT_EQ(snapshot->summary.at(SnapshotSummaryFields::kAddedRecords), "100");
+}
+
+TEST_F(MergingSnapshotUpdateTest, ApplyReadsParentManifestListOnce) {
+  ICEBERG_UNWRAP_OR_FAIL(auto counting_io, UseCountingFileIO());
+  CommitFileA();
+  ICEBERG_UNWRAP_OR_FAIL(auto snapshot, table_->current_snapshot());
+  counting_io->ResetCounts();
+
+  ICEBERG_UNWRAP_OR_FAIL(auto op, NewOverwriteUpdate());
+  EXPECT_THAT(op->AddFile(file_b_), IsOk());
+  EXPECT_THAT(op->Commit(), IsOk());
+
+  EXPECT_EQ(counting_io->InputCount(snapshot->manifest_list), 1);
+}
+
+TEST_F(MergingSnapshotUpdateTest, ApplyOnEmptyTableReadsNoManifestList) {
+  ICEBERG_UNWRAP_OR_FAIL(auto counting_io, UseCountingFileIO());
+
+  ICEBERG_UNWRAP_OR_FAIL(auto op, NewOverwriteUpdate());
+  EXPECT_THAT(op->AddFile(file_a_), IsOk());
+  EXPECT_THAT(op->ApplyForTest(*table_->metadata(), nullptr), IsOk());
+
+  EXPECT_THAT(counting_io->InputLocationsWithSuffix(".avro"), ::testing::IsEmpty());
+}
+
+TEST_F(MergingSnapshotUpdateTest, ApplyReadsParentManifestListOncePerAttempt) {
+  ICEBERG_UNWRAP_OR_FAIL(auto counting_io, UseCountingFileIO());
+  CommitFileA();
+  ICEBERG_UNWRAP_OR_FAIL(auto snapshot, table_->current_snapshot());
+  counting_io->ResetCounts();
+
+  FailCommits(1);
+  ICEBERG_UNWRAP_OR_FAIL(auto op, NewOverwriteUpdate());
+  EXPECT_THAT(op->AddFile(file_b_), IsOk());
+  EXPECT_THAT(op->Commit(), IsOk());
+
+  EXPECT_EQ(counting_io->InputCount(snapshot->manifest_list), 2);
 }
 
 TEST_F(MergingSnapshotUpdateTest, CommitReportsCreatedSnapshot) {
